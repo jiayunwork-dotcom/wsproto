@@ -219,6 +219,31 @@ class PerMessageDeflate(Extension):
 
         return RsvBits(True, False, False)
 
+    def _inbound_decompress(
+        self, proto: FrameDecoder | FrameProtocol, data: bytes,
+    ) -> bytes | CloseReason:
+        assert self._decompressor is not None
+
+        max_message_size = proto.max_message_size
+        if max_message_size is None:
+            try:
+                return self._decompressor.decompress(bytes(data))
+            except zlib.error:
+                return CloseReason.INVALID_FRAME_PAYLOAD_DATA
+
+        # Bound the amount of data a single compressed chunk can expand to,
+        # so a small compressed frame cannot be inflated far beyond the
+        # message limit in memory.
+        allowed = max_message_size - proto.inbound_message_size
+        try:
+            decompressed = self._decompressor.decompress(bytes(data), allowed)
+        except zlib.error:
+            return CloseReason.INVALID_FRAME_PAYLOAD_DATA
+
+        if self._decompressor.unconsumed_tail or len(decompressed) > allowed:
+            return CloseReason.MESSAGE_TOO_BIG
+        return decompressed
+
     def frame_inbound_payload_data(
         self, proto: FrameDecoder | FrameProtocol, data: bytes,
     ) -> bytes | CloseReason:
@@ -226,10 +251,7 @@ class PerMessageDeflate(Extension):
             return data
         assert self._decompressor is not None
 
-        try:
-            return self._decompressor.decompress(bytes(data))
-        except zlib.error:
-            return CloseReason.INVALID_FRAME_PAYLOAD_DATA
+        return self._inbound_decompress(proto, data)
 
     def frame_inbound_complete(
         self, proto: FrameDecoder | FrameProtocol, fin: bool,
@@ -245,7 +267,9 @@ class PerMessageDeflate(Extension):
         assert self._decompressor is not None
 
         try:
-            data = self._decompressor.decompress(b"\x00\x00\xff\xff")
+            data = self._inbound_decompress(proto, b"\x00\x00\xff\xff")
+            if isinstance(data, CloseReason):
+                return data
             data += self._decompressor.flush()
         except zlib.error:
             return CloseReason.INVALID_FRAME_PAYLOAD_DATA

@@ -332,10 +332,14 @@ class MessageDecoder:
 
 class FrameDecoder:
     def __init__(
-        self, client: bool, extensions: list[Extension] | None = None,
+        self,
+        client: bool,
+        extensions: list[Extension] | None = None,
+        max_message_size: int | None = None,
     ) -> None:
         self.client = client
         self.extensions = extensions or []
+        self.max_message_size = max_message_size
 
         self.buffer = Buffer()
 
@@ -344,6 +348,10 @@ class FrameDecoder:
         self.masker: None | XorMaskerNull | XorMaskerSimple = None
         self.payload_required = 0
         self.payload_consumed = 0
+        # Total size, in bytes, of the data message currently being
+        # reassembled, measured after any extensions (e.g. decompression)
+        # have processed the payload. Control frames are not counted.
+        self.inbound_message_size = 0
 
     def receive_bytes(self, data: bytes) -> None:
         self.buffer.feed(data)
@@ -388,6 +396,10 @@ class FrameDecoder:
                     final += result
             payload += final
 
+        self._account_inbound_payload(
+            self.header.opcode, payload, finished, self.header.fin,
+        )
+
         frame = Frame(self.effective_opcode, bytes(payload), finished, self.header.fin)
 
         if finished:
@@ -398,6 +410,32 @@ class FrameDecoder:
             self.effective_opcode = Opcode.CONTINUATION
 
         return frame
+
+    def _account_inbound_payload(
+        self, opcode: Opcode, payload: bytearray, frame_finished: bool, fin: bool,
+    ) -> None:
+        if opcode.iscontrol():
+            # Control frames neither count towards the limit nor reset a
+            # message that is being reassembled around them.
+            return
+
+        # Size is measured after extensions have processed the payload, so
+        # the limit applies to the decompressed message rather than the
+        # compressed bytes on the wire.
+        self.inbound_message_size += len(payload)
+        if (
+            self.max_message_size is not None
+            and self.inbound_message_size > self.max_message_size
+        ):
+            msg = (
+                f"message of {self.inbound_message_size} bytes exceeds "
+                f"max_message_size of {self.max_message_size}"
+            )
+            raise ParseFailed(msg, CloseReason.MESSAGE_TOO_BIG)
+
+        if frame_finished and fin:
+            # The whole (possibly fragmented) message is complete.
+            self.inbound_message_size = 0
 
     def parse_header(self) -> bool:
         data = self.buffer.consume_exactly(2)
@@ -509,16 +547,31 @@ class FrameDecoder:
 
 
 class FrameProtocol:
-    def __init__(self, client: bool, extensions: list[Extension]) -> None:
+    def __init__(
+        self,
+        client: bool,
+        extensions: list[Extension],
+        max_message_size: int | None = None,
+    ) -> None:
         self.client = client
         self.extensions = [ext for ext in extensions if ext.enabled()]
 
         # Global state
-        self._frame_decoder = FrameDecoder(self.client, self.extensions)
+        self._frame_decoder = FrameDecoder(
+            self.client, self.extensions, max_message_size,
+        )
         self._message_decoder = MessageDecoder()
         self._parse_more = self._parse_more_gen()
 
         self._outbound_opcode: Opcode | None = None
+
+    @property
+    def max_message_size(self) -> int | None:
+        return self._frame_decoder.max_message_size
+
+    @property
+    def inbound_message_size(self) -> int:
+        return self._frame_decoder.inbound_message_size
 
     def _process_close(self, frame: Frame) -> Frame:
         data = frame.payload

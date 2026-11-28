@@ -680,6 +680,113 @@ class TestFrameDecoder:
         )
 
 
+class TestFrameDecoderMaxMessageSize:
+    def _frame(self, opcode: int, payload: bytes, fin: bool = True) -> bytes:
+        header = bytes([(0x80 if fin else 0) | opcode, len(payload)])
+        return header + payload
+
+    def test_defaults_to_no_limit(self) -> None:
+        decoder = fp.FrameDecoder(client=True)
+        assert decoder.max_message_size is None
+        assert decoder.inbound_message_size == 0
+
+    def test_message_under_limit(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+        decoder.receive_bytes(self._frame(0x2, b"x" * 5))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == b"x" * 5
+        assert decoder.inbound_message_size == 0
+
+    def test_message_exactly_at_limit_is_accepted(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+        decoder.receive_bytes(self._frame(0x2, b"x" * 10))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == b"x" * 10
+
+    def test_message_over_limit(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+        decoder.receive_bytes(self._frame(0x2, b"x" * 11))
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            decoder.process_buffer()
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_limit_accumulates_across_fragmented_message(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+
+        # First fragment stays within the limit and keeps the running total.
+        decoder.receive_bytes(self._frame(0x2, b"x" * 6, fin=False))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert decoder.inbound_message_size == 6
+
+        # Second fragment pushes the reassembled message over the limit.
+        decoder.receive_bytes(self._frame(0x0, b"y" * 5, fin=True))
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            decoder.process_buffer()
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_fragmented_message_exactly_at_limit_is_accepted(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+
+        decoder.receive_bytes(self._frame(0x2, b"x" * 5, fin=False))
+        assert decoder.process_buffer() is not None
+        decoder.receive_bytes(self._frame(0x0, b"y" * 5, fin=True))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == b"y" * 5
+        # A finished message resets the counter for the next message.
+        assert decoder.inbound_message_size == 0
+
+    def test_counter_resets_between_messages(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=10)
+
+        decoder.receive_bytes(self._frame(0x2, b"x" * 10))
+        assert decoder.process_buffer() is not None
+        decoder.receive_bytes(self._frame(0x2, b"y" * 10))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == b"y" * 10
+
+    def test_limit_accumulates_within_a_chunked_frame(self) -> None:
+        # A single frame fed in several buffer chunks must still be measured
+        # against the same running total.
+        frame_bytes = b"\x82\x7e" + struct.pack("!H", 256) + b"z" * 256
+        decoder = fp.FrameDecoder(client=True, max_message_size=100)
+
+        failure: fp.ParseFailed | None = None
+        for offset in range(0, len(frame_bytes), 37):
+            decoder.receive_bytes(frame_bytes[offset : offset + 37])
+            try:
+                decoder.process_buffer()
+            except fp.ParseFailed as exc:
+                failure = exc
+                break
+
+        assert failure is not None
+        assert failure.code is fp.CloseReason.MESSAGE_TOO_BIG
+        assert decoder.inbound_message_size > 100
+
+    def test_control_frames_are_not_counted(self) -> None:
+        decoder = fp.FrameDecoder(client=True, max_message_size=5)
+
+        # A 125-byte ping (the largest legal control frame) between two data
+        # frames neither counts towards the limit nor resets the total.
+        ping = b"\x89\x7d" + b"p" * 125
+        decoder.receive_bytes(ping)
+        ping_frame = decoder.process_buffer()
+        assert ping_frame is not None
+        assert ping_frame.opcode is fp.Opcode.PING
+
+        decoder.receive_bytes(self._frame(0x2, b"abc", fin=False))
+        assert decoder.process_buffer() is not None
+        decoder.receive_bytes(self._frame(0x0, b"de", fin=True))
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == b"de"
+
+
 class TestFrameDecoderExtensions:
     class FakeExtension(wpext.Extension):
         name = "fake"
@@ -918,6 +1025,37 @@ class TestFrameProtocolReceive:
         assert frame.opcode == fp.Opcode.TEXT
         assert len(frame.payload) == len(payload)
         assert frame.payload == payload
+
+    def test_max_message_size_is_exposed(self) -> None:
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=1234,
+        )
+        assert protocol.max_message_size == 1234
+        assert protocol.inbound_message_size == 0
+
+    def test_message_over_limit_raises(self) -> None:
+        payload = b"x" * 11
+        frame_bytes = b"\x82" + bytearray([len(payload)]) + payload
+
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=10,
+        )
+        protocol.receive_bytes(frame_bytes)
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            list(protocol.received_frames())
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_message_at_limit_is_accepted(self) -> None:
+        payload = b"x" * 10
+        frame_bytes = b"\x82" + bytearray([len(payload)]) + payload
+
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=10,
+        )
+        protocol.receive_bytes(frame_bytes)
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].payload == payload
 
     def _close_test(
         self,

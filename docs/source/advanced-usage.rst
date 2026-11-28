@@ -70,6 +70,29 @@ directly.
     for event in connection.events():
         # As with WSConnection, only without any handshake events
 
+Limiting inbound message size
+------------------------------
+
+An inbound message size limit can be configured with ``max_message_size``,
+measured in bytes of the fully reassembled message after any extensions
+(for example permessage-deflate) have been applied. Fragmented messages
+accumulate towards the limit, control frames do not count, and a message
+exactly equal to the limit is still accepted. When the limit is exceeded,
+the connection yields a single
+:class:`~wsproto.events.CloseConnection` event carrying close code
+``1009`` (``MESSAGE_TOO_BIG``) and enters its closing flow; bytes fed in
+afterwards can no longer produce message events. The default of ``None``
+disables the limit and preserves the unbounded behavior.
+
+.. code-block:: python
+
+    # Reject any inbound message larger than 1 MiB.
+    connection = Connection(
+        ConnectionType.SERVER,
+        extensions=agreed_extensions,
+        max_message_size=1024 * 1024,
+    )
+
 HTTP/2
 ------
 

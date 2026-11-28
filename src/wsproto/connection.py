@@ -75,6 +75,7 @@ class Connection:
         connection_type: ConnectionType,
         extensions: list[Extension] | None = None,
         trailing_data: bytes = b"",
+        max_message_size: int | None = None,
     ) -> None:
         """
         Constructor
@@ -85,10 +86,27 @@ class Connection:
         :param list extensions: The proposed extensions.
         :param bytes trailing_data: Data that has been received, but not yet
             processed.
+        :param max_message_size: Optional inbound message size limit, measured
+            in bytes of the fully reassembled message after any extensions
+            (e.g. permessage-deflate) have been applied. A message whose size
+            is exactly equal to the limit is accepted; a larger message causes
+            the connection to yield a single
+            :class:`~wsproto.events.CloseConnection` event with code
+            :data:`~wsproto.frame_protocol.CloseReason.MESSAGE_TOO_BIG`
+            (1009) and to enter the closing flow. The limit applies to text
+            and binary messages, including fragmented ones, but not to
+            control frames. ``None`` (the default) disables the limit.
         """
+        if max_message_size is not None and (
+            not isinstance(max_message_size, int) or max_message_size < 0
+        ):
+            msg = "max_message_size must be a non-negative integer or None"
+            raise ValueError(msg)
         self.client = connection_type is ConnectionType.CLIENT
         self._events: deque[Event] = deque()
-        self._proto = FrameProtocol(self.client, extensions or [])
+        self._proto = FrameProtocol(
+            self.client, extensions or [], max_message_size,
+        )
         self._state = ConnectionState.OPEN
         self.receive_data(trailing_data)
 
@@ -150,7 +168,10 @@ class Connection:
             msg = "Connection already closed."
             raise LocalProtocolError(msg)
         else:
-            pass  # pragma: no cover
+            # In REMOTE_CLOSING (or REJECTING) the connection is already in
+            # its closing flow, so any further inbound bytes are discarded
+            # rather than buffered for later parsing.
+            pass
 
     def events(self) -> Generator[Event, None, None]:
         """
@@ -210,4 +231,13 @@ class Connection:
                 else:
                     pass  # pragma: no cover
         except ParseFailed as exc:
+            # A fatal parse failure (including an over-limit message)
+            # terminates the connection exactly once: the frame protocol's
+            # parse generator is exhausted by the exception, so no further
+            # frames can ever be produced from bytes received afterwards.
+            self._state = (
+                ConnectionState.CLOSED
+                if self.state is ConnectionState.LOCAL_CLOSING
+                else ConnectionState.REMOTE_CLOSING
+            )
             yield CloseConnection(code=exc.code, reason=str(exc))

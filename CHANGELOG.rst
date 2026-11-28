@@ -4,6 +4,20 @@ Release History
 1.4.0 (unreleased)
 ------------------
 
+- Add an optional ``max_message_size`` parameter to ``Connection`` that
+  limits the size, in bytes, of inbound text and binary messages measured
+  after extensions (such as permessage-deflate) have been applied.
+  Fragmented messages are accumulated against the limit, control frames
+  are not counted, and a message exactly equal to the limit is accepted.
+  An over-limit message yields a single ``CloseConnection`` event with
+  close code 1009 (``MESSAGE_TOO_BIG``) and moves the connection into its
+  closing flow; further inbound bytes can no longer produce events.
+  Decompression is bounded by the remaining budget so a small compressed
+  frame cannot inflate far beyond the limit in memory.
+- Fatal inbound protocol errors (invalid opcodes, invalid UTF-8 and
+  extension errors) now move the connection into its closing flow as
+  well, so frames received after such an error can no longer be silently
+  buffered.
 - Require ``event_hint`` when constructing ``RemoteProtocolError``.
   This is an API-breaking change.
 
