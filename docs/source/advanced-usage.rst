@@ -93,6 +93,53 @@ disables the limit and preserves the unbounded behavior.
         max_message_size=1024 * 1024,
     )
 
+Isolating compression between groups of messages
+-------------------------------------------------
+
+When permessage-deflate is negotiated with context takeover, every
+outgoing message is compressed against the history of *all* previous
+messages on the connection. If a single connection multiplexes messages
+that belong to different confidential groups, this means one group's
+compressed bytes can depend on another group's content. To prevent that,
+enable compression group isolation when creating the connection and tag
+each outgoing message with the group it belongs to:
+
+.. code-block:: python
+
+    from wsproto import ConnectionType, WSConnection
+    from wsproto.events import TextMessage
+
+    # The switch is available on WSConnection (client and server) before
+    # the upgrade, and likewise on a directly created Connection.
+    ws = WSConnection(ConnectionType.CLIENT, compression_group_isolation=True)
+    ...  # handshake as usual
+
+    # The first fragment of a message must name a non-empty group.
+    ws.send(TextMessage("for alice", compression_group="alice"))
+    ws.send(TextMessage("for bob", compression_group="bob"))
+    # Re-entering a group starts its compression history from scratch.
+    ws.send(TextMessage("for alice again", compression_group="alice"))
+
+    # Fragmented messages: continuation fragments may omit the group or
+    # repeat the same one. Ping and Pong may be interleaved freely.
+    ws.send(TextMessage("part 1", message_finished=False, compression_group="alice"))
+    ws.send(TextMessage("part 2", compression_group="alice"))
+
+A message may only reuse the compression history accumulated since its
+group was most recently entered, so with identical fragmentation a
+group's compressed payload is unaffected by any other group's content.
+Group names are case-sensitive strings. An invalid group (missing or
+empty on the first fragment, not a string, or mismatching the message in
+progress) raises an error without emitting bytes or disturbing the
+message in progress, which can then still be sent to completion.
+
+The switch only governs local sending: the negotiated window sizes and
+context-takeover agreement are unaffected, messages are still compressed
+whenever they would be without isolation (or sent uncompressed if
+permessage-deflate was not negotiated), and the peer needs no changes to
+decode them. Connections created without the switch send with the
+historical shared-context behavior and ignore the group.
+
 HTTP/2
 ------
 

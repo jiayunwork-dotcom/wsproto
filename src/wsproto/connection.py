@@ -76,6 +76,7 @@ class Connection:
         extensions: list[Extension] | None = None,
         trailing_data: bytes = b"",
         max_message_size: int | None = None,
+        compression_group_isolation: bool = False,
     ) -> None:
         """
         Constructor
@@ -96,6 +97,18 @@ class Connection:
             (1009) and to enter the closing flow. The limit applies to text
             and binary messages, including fragmented ones, but not to
             control frames. ``None`` (the default) disables the limit.
+        :param bool compression_group_isolation: Isolate the compression
+            history of outgoing messages by group. When enabled, every
+            :class:`~wsproto.events.Message` sent must name the
+            ``compression_group`` it belongs to, and a message may only
+            reuse the permessage-deflate history accumulated since the
+            current group was most recently entered; switching groups
+            (including returning to an earlier group) starts the
+            compression context afresh so that one group's messages
+            cannot influence another group's compressed bytes. This only
+            affects local sending; the peer needs no changes to decode
+            the messages. Defaults to ``False``, which sends with the
+            historical shared-context behavior.
         """
         if max_message_size is not None and (
             not isinstance(max_message_size, int) or max_message_size < 0
@@ -105,7 +118,10 @@ class Connection:
         self.client = connection_type is ConnectionType.CLIENT
         self._events: deque[Event] = deque()
         self._proto = FrameProtocol(
-            self.client, extensions or [], max_message_size,
+            self.client,
+            extensions or [],
+            max_message_size,
+            compression_group_isolation=compression_group_isolation,
         )
         self._state = ConnectionState.OPEN
         self.receive_data(trailing_data)
@@ -117,7 +133,11 @@ class Connection:
     def send(self, event: Event) -> bytes:
         data = b""
         if isinstance(event, Message) and self.state == ConnectionState.OPEN:
-            data += self._proto.send_data(event.data, event.message_finished)
+            data += self._proto.send_data(
+                event.data,
+                event.message_finished,
+                compression_group=event.compression_group,
+            )
         elif isinstance(event, Ping) and self.state == ConnectionState.OPEN:
             data += self._proto.ping(event.payload)
         elif isinstance(event, Pong) and self.state == ConnectionState.OPEN:

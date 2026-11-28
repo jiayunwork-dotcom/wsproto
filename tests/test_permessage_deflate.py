@@ -9,7 +9,7 @@ import pytest
 from wsproto import extensions as wpext
 from wsproto import frame_protocol as fp
 from wsproto.connection import CLIENT, SERVER, Connection, ConnectionState
-from wsproto.events import BytesMessage, CloseConnection
+from wsproto.events import BytesMessage, CloseConnection, Ping, TextMessage
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -536,6 +536,43 @@ class TestPerMessageDeflate:
         rsv, data = ext.frame_outbound(proto, fp.Opcode.BINARY, rsv, b"", False)
         assert rsv.rsv1 is True
         assert ext._compressor is not None
+
+    def test_control_frames_between_compressed_fragments(self) -> None:
+        # Control frames may be interleaved within a fragmented message
+        # (RFC 6455, Section 5.4); they must not disturb the compression
+        # state of the message in progress.
+        client_ext, server_ext = _negotiated_extensions()
+        client = Connection(CLIENT, extensions=[client_ext])
+        server = Connection(SERVER, extensions=[server_ext])
+
+        server.receive_data(
+            client.send(TextMessage("before-", message_finished=False)),
+        )
+        server.receive_data(client.send(Ping(payload=b"interleaved")))
+        server.receive_data(client.send(TextMessage("after")))
+        events = list(server.events())
+
+        assert isinstance(events[1], Ping)
+        texts = [event for event in events if isinstance(event, TextMessage)]
+        assert "".join(event.data for event in texts) == "before-after"
+        assert texts[-1].message_finished
+        assert server.state is ConnectionState.OPEN
+
+    def test_control_frames_between_uncompressed_fragments(self) -> None:
+        client = Connection(CLIENT)  # no extensions negotiated
+        server = Connection(SERVER)
+
+        server.receive_data(
+            client.send(TextMessage("before-", message_finished=False)),
+        )
+        server.receive_data(client.send(Ping(payload=b"interleaved")))
+        server.receive_data(client.send(TextMessage("after")))
+        events = list(server.events())
+
+        texts = [event for event in events if isinstance(event, TextMessage)]
+        assert "".join(event.data for event in texts) == "before-after"
+        assert texts[-1].message_finished
+        assert server.state is ConnectionState.OPEN
 
     @pytest.mark.parametrize("params", parameter_sets)
     def test_repr(self, params: Params) -> None:

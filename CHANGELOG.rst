@@ -4,6 +4,25 @@ Release History
 1.4.0 (unreleased)
 ------------------
 
+- Add optional compression group isolation for sending, enabled with the
+  new ``compression_group_isolation`` parameter of ``WSConnection``,
+  ``H11Handshake`` and ``Connection``. When enabled, each outgoing
+  ``Message`` names the ``compression_group`` it belongs to (a new
+  optional field on ``Message``), and a message may only reuse the
+  permessage-deflate history accumulated since that group was most
+  recently entered. This prevents one group's messages from influencing
+  another group's compressed bytes when several confidential groups
+  share a connection. The switch only affects local sending: negotiated
+  window sizes and context-takeover terms still apply, messages are
+  still compressed whenever they would be otherwise, and peers decode
+  them with the stock decoder. Invalid groups (missing or empty on the
+  first fragment, not a string, or mismatching the message in progress)
+  raise an error without emitting bytes or disturbing the message in
+  progress.
+- Bugfix: a Ping or Pong frame interleaved between the fragments of a
+  compressed message no longer corrupts the receiver's decompression
+  state; the message is now reassembled correctly instead of the
+  connection failing with close code 1007.
 - Add an optional ``max_message_size`` parameter to ``Connection`` that
   limits the size, in bytes, of inbound text and binary messages measured
   after extensions (such as permessage-deflate) have been applied.

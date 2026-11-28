@@ -25,15 +25,25 @@ class WSConnection:
     Represents the local end of a WebSocket connection to a remote peer.
     """
 
-    def __init__(self, connection_type: ConnectionType) -> None:
+    def __init__(
+        self,
+        connection_type: ConnectionType,
+        compression_group_isolation: bool = False,
+    ) -> None:
         """
         Constructor
 
         :param wsproto.connection.ConnectionType connection_type: Controls
             whether the library behaves as a client or as a server.
+        :param bool compression_group_isolation: Enable compression group
+            isolation for sending on the connection established by the
+            handshake. See :class:`wsproto.connection.Connection`.
         """
         self.client = connection_type is ConnectionType.CLIENT
-        self.handshake = H11Handshake(connection_type)
+        self.handshake = H11Handshake(
+            connection_type,
+            compression_group_isolation=compression_group_isolation,
+        )
         self.connection: Connection | None = None
 
     @property

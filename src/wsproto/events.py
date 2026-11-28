@@ -222,11 +222,23 @@ class Message(Event, Generic[T]):
        True if this frame is the last one of this message, False if
        more frames are expected.
 
+    .. attribute:: compression_group
+
+       The name of the compression group this message (or message
+       fragment) belongs to. This is only consulted when sending on a
+       connection created with ``compression_group_isolation=True``;
+       see :class:`wsproto.connection.Connection`. The first fragment
+       of a message must then carry a non-empty string; continuation
+       fragments may omit it (``None``) or repeat the same name. It is
+       ignored on connections without isolation and is always ``None``
+       on received events.
+
     """
 
     data: T
     frame_finished: bool = True
     message_finished: bool = True
+    compression_group: str | None = None
 
 
 @dataclass(frozen=True)

@@ -39,10 +39,24 @@ WEBSOCKET_UPGRADE = b"websocket"
 
 
 class H11Handshake:
-    """A Handshake implementation for HTTP/1.1 connections."""
+    """
+    A Handshake implementation for HTTP/1.1 connections.
 
-    def __init__(self, connection_type: ConnectionType) -> None:
+    :param wsproto.connection.ConnectionType connection_type: Whether
+        this object is on the client- or server-side of a connection.
+    :param bool compression_group_isolation: Enable compression group
+        isolation for sending on the connection established by this
+        handshake. See
+        :class:`wsproto.connection.Connection`.
+    """
+
+    def __init__(
+        self,
+        connection_type: ConnectionType,
+        compression_group_isolation: bool = False,
+    ) -> None:
         self.client = connection_type is ConnectionType.CLIENT
+        self._compression_group_isolation = compression_group_isolation
         self._state = ConnectionState.CONNECTING
 
         if self.client:
@@ -305,6 +319,7 @@ class H11Handshake:
         self._connection = Connection(
             ConnectionType.CLIENT if self.client else ConnectionType.SERVER,
             event.extensions,
+            compression_group_isolation=self._compression_group_isolation,
         )
         self._state = ConnectionState.OPEN
         return self._h11_connection.send(response) or b""
@@ -448,6 +463,7 @@ class H11Handshake:
             ConnectionType.CLIENT if self.client else ConnectionType.SERVER,
             extensions,
             self._h11_connection.trailing_data[0],
+            compression_group_isolation=self._compression_group_isolation,
         )
         self._state = ConnectionState.OPEN
         return AcceptConnection(

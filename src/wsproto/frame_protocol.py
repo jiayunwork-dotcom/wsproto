@@ -13,6 +13,8 @@ from codecs import IncrementalDecoder, getincrementaldecoder
 from enum import IntEnum
 from typing import TYPE_CHECKING, NamedTuple
 
+from .utilities import LocalProtocolError
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 
@@ -552,9 +554,11 @@ class FrameProtocol:
         client: bool,
         extensions: list[Extension],
         max_message_size: int | None = None,
+        compression_group_isolation: bool = False,
     ) -> None:
         self.client = client
         self.extensions = [ext for ext in extensions if ext.enabled()]
+        self.compression_group_isolation = compression_group_isolation
 
         # Global state
         self._frame_decoder = FrameDecoder(
@@ -564,6 +568,7 @@ class FrameProtocol:
         self._parse_more = self._parse_more_gen()
 
         self._outbound_opcode: Opcode | None = None
+        self._outbound_compression_group: str | None = None
 
     @property
     def max_message_size(self) -> int | None:
@@ -572,6 +577,12 @@ class FrameProtocol:
     @property
     def inbound_message_size(self) -> int:
         return self._frame_decoder.inbound_message_size
+
+    @property
+    def outbound_compression_group(self) -> str | None:
+        # The compression group of the message currently being sent,
+        # or of the most recent message if none is in progress.
+        return self._outbound_compression_group
 
     def _process_close(self, frame: Frame) -> Frame:
         data = frame.payload
@@ -664,7 +675,10 @@ class FrameProtocol:
         return self._serialize_frame(Opcode.PONG, payload)
 
     def send_data(
-        self, payload: bytes | bytearray | str = b"", fin: bool = True,
+        self,
+        payload: bytes | bytearray | str = b"",
+        fin: bool = True,
+        compression_group: str | None = None,
     ) -> bytearray:
         if isinstance(payload, (bytes, bytearray, memoryview)):
             opcode = Opcode.BINARY
@@ -676,17 +690,52 @@ class FrameProtocol:
             raise TypeError(msg)
 
         if self._outbound_opcode is None:
+            # The first frame of a new message. All validation happens
+            # before any state is touched, so a rejected send leaves the
+            # message in progress (if any) and the compression history
+            # untouched.
+            if self.compression_group_isolation:
+                self._validate_first_frame_group(compression_group)
             self._outbound_opcode = opcode
+            self._outbound_compression_group = compression_group
         elif self._outbound_opcode is not opcode:
             msg = "Data type mismatch inside message"
             raise TypeError(msg)
         else:
+            # A continuation frame of the message in progress.
+            if self.compression_group_isolation:
+                self._validate_continuation_group(compression_group)
             opcode = Opcode.CONTINUATION
 
         if fin:
             self._outbound_opcode = None
 
         return self._serialize_frame(opcode, payload, fin)
+
+    def _validate_first_frame_group(self, compression_group: str | None) -> None:
+        if compression_group is not None and not isinstance(compression_group, str):
+            msg = "Compression group must be a string or None"
+            raise TypeError(msg)
+        if not compression_group:
+            msg = (
+                "Compression group isolation requires a non-empty "
+                "compression_group on the first frame of a message"
+            )
+            raise LocalProtocolError(msg)
+
+    def _validate_continuation_group(self, compression_group: str | None) -> None:
+        if compression_group is None:
+            return
+        if not isinstance(compression_group, str):
+            msg = "Compression group must be a string or None"
+            raise TypeError(msg)
+        if compression_group != self._outbound_compression_group:
+            msg = (
+                f"Compression group {compression_group!r} does not match the "
+                f"group {self._outbound_compression_group!r} of the message "
+                "in progress"
+            )
+            raise LocalProtocolError(msg)
 
     def _make_fin_rsv_opcode(self, fin: bool, rsv: RsvBits, opcode: Opcode) -> int:
         fin_bits = int(fin) << 7

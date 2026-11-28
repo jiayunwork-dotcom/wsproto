@@ -83,6 +83,10 @@ class PerMessageDeflate(Extension):
 
         self._compressor: Optional[zlib._Compress] = None  # noqa
         self._decompressor: Optional[zlib._Decompress] = None  # noqa
+        # The compression group whose history is held by the current
+        # compressor. Only tracked when the connection was created with
+        # compression group isolation enabled.
+        self._outbound_group: str | None = None
         # This refers to the current frame
         self._inbound_is_compressible: bool | None = None
         # This refers to the ongoing message (which might span multiple
@@ -259,7 +263,11 @@ class PerMessageDeflate(Extension):
         if not fin:
             return None
         if not self._inbound_is_compressible:
-            self._inbound_compressed = None
+            # A control frame. Control frames may be interleaved within a
+            # fragmented message (RFC 6455, Section 5.4), so the state of
+            # a compressed message in progress must be left alone.
+            if not self._inbound_compressed:
+                self._inbound_compressed = None
             return None
         if not self._inbound_compressed:
             self._inbound_compressed = None
@@ -299,6 +307,19 @@ class PerMessageDeflate(Extension):
 
         if opcode is not Opcode.CONTINUATION:
             rsv = RsvBits(True, rsv[1], rsv[2])
+            if getattr(proto, "compression_group_isolation", False):
+                # Compression group isolation: a message may only reuse
+                # the compression history accumulated since the current
+                # group was most recently entered. Starting a message in
+                # a different group therefore discards the compressor,
+                # so no history from any other group can leak into this
+                # message's compressed payload. The peer's decoder is
+                # unaffected: a fresh deflate stream remains valid input
+                # for a continuing decompressor.
+                group = getattr(proto, "outbound_compression_group", None)
+                if group != self._outbound_group:
+                    self._compressor = None
+                    self._outbound_group = group
 
         if self._compressor is None:
             assert opcode is not Opcode.CONTINUATION
